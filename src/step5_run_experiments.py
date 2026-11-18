@@ -25,6 +25,8 @@ def parser():
     p.add_argument("--max-seq-length", type=int, default=config.STEP4_MAX_SEQ_LENGTH)
     p.add_argument("--max-image-pixels", type=int)
     p.add_argument("--epochs", type=float, default=config.STEP5_EPOCHS)
+    p.add_argument("--loss-mode", choices=("token_mean", "example_mean"), default="token_mean")
+    p.add_argument("--positive-weight", default="1", help="Example-mean CE: positive multiplier or train_ratio")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--full", action="store_true")
     mode.add_argument("--smoke", action="store_true", help="Default: ten subjects per split; two optimizer steps")
@@ -109,7 +111,8 @@ def training_command(args, variant, dataset):
     if variant == "xgboost":
         return [*cmd, "--windows", str(args.windows)]
     cmd += ["--dataset", str(dataset), "--model", args.model, "--revision", args.revision,
-            "--max-seq-length", str(args.max_seq_length), "--epochs", str(args.epochs), "--predict-test"]
+            "--max-seq-length", str(args.max_seq_length), "--epochs", str(args.epochs), "--predict-test",
+            "--loss-mode", args.loss_mode, "--positive-weight", args.positive_weight]
     for enabled, flag in ((args.allow_kg_reduction, "--allow-kg-reduction"),
                           (args.rationales, "--rationales"), (args.offline, "--offline")):
         if enabled:
@@ -142,6 +145,7 @@ def compare(args, prediction_files, reference):
     run = start_tracking(tracking_args, {
         "mode": "full" if args.full else "smoke", "variants": list(predictions),
         "model": args.model, "max_seq_length": args.max_seq_length,
+            "loss_mode": args.loss_mode, "positive_weight": args.positive_weight,
     })
     if run:
         try:
@@ -169,6 +173,7 @@ def main(argv=None):
     args.wandb_group = args.wandb_group or args.output.name
     plan = {"kg_serialization": config.STEP4_KG_FORMAT, "variants": args.variants, "mode": "full" if args.full else "smoke",
             "model": args.model, "max_seq_length": args.max_seq_length,
+            "loss_mode": args.loss_mode, "positive_weight": args.positive_weight,
             "xgboost_reused": bool(args.xgboost_predictions),
             "output": str(args.output), "wandb_mode": args.wandb_mode,
             "stages": ["prepare selected datasets", "train sequentially", "held-out predictions", "comparison"]}

@@ -564,3 +564,50 @@ def test_audit_adapter_rejects_wrong_stay_or_unfrozen_annotations(synthetic_pipe
         manifest.loc[0, "split"] = "train"
     with pytest.raises(ValueError):
         audit_heldout_sample(manifest, predictions, windows, trajectories, selected)
+
+
+def test_weighted_example_loss_matches_full_logits_and_accumulation():
+    from copy import deepcopy
+    from src.step5_training import supervised_position_loss
+    torch.manual_seed(21)
+    reference = _tiny_qwen_lora()
+    selected = deepcopy(reference)
+    ids = torch.tensor([[1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6]])
+    labels = torch.full_like(ids, -100)
+    labels[0, -1:] = ids[0, -1:]
+    labels[1, -3:] = ids[1, -3:]
+    full = reference(input_ids=ids, attention_mask=torch.ones_like(ids), use_cache=False).logits
+    tokens = torch.nn.functional.cross_entropy(full[:, :-1].float().reshape(-1, 64),
+        labels[:, 1:].reshape(-1), ignore_index=-100, reduction='none').reshape(2, -1)
+    weights = torch.tensor([.8, 1.6])
+    expected = ((tokens.sum(1) / (labels[:, 1:] != -100).sum(1)) * weights).mean()
+    expected.backward()
+    accumulated = 0.
+    for i in range(2):
+        batch = dict(input_ids=ids[i:i+1], attention_mask=torch.ones_like(ids[i:i+1]), labels=labels[i:i+1])
+        loss, _ = supervised_position_loss(selected, batch, example_mean=True, example_weights=weights[i:i+1])
+        (loss / 2).backward()
+        accumulated += loss.detach() / 2
+    torch.testing.assert_close(accumulated, expected.detach())
+    for a, b in zip(reference.parameters(), selected.parameters()):
+        if a.grad is not None:
+            torch.testing.assert_close(a.grad, b.grad, rtol=2e-4, atol=1e-6)
+
+
+def test_example_trainer_weights_training_but_not_validation(tmp_path):
+    from types import SimpleNamespace
+    processor = SimpleNamespace(tokenizer=SimpleNamespace(encode=lambda text, **kw: [6] if text == 'Sepsis' else [5, 6]))
+    trainer = SepsisTrainer(model=_tiny_qwen_lora(),
+        args=get_training_arguments(output_dir=tmp_path, use_cpu=True, bf16=False, fp16=False, report_to='none', eval_strategy='no'),
+        processor=processor, data_collator=MultimodalDataCollator(),
+        loss_mode='example_mean', class_weights=(.75, 1.5))
+    batch = dict(input_ids=torch.tensor([[1,2,3,4,5,6]]),
+                 attention_mask=torch.ones(1,6,dtype=torch.long),
+                 labels=torch.tensor([[-100,-100,-100,-100,-100,6]]))
+    trainer.model.train()
+    train = trainer.compute_loss(trainer.model, batch)
+    trainer.model.eval()
+    validation = trainer.compute_loss(trainer.model, batch)
+    torch.testing.assert_close(train, validation * 1.5)
+    assert trainer.loss_is_scaled_for_ga is False
+    assert trainer.model_accepts_loss_kwargs is False

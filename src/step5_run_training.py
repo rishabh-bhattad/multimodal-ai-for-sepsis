@@ -95,6 +95,8 @@ def parser():
     p.add_argument("--predict-test", action="store_true", help="After training, save local held-out probabilities")
     p.add_argument("--rationales", action="store_true", help="Also generate local test rationales (slower)")
     p.add_argument("--epochs", type=float, default=config.STEP5_EPOCHS)
+    p.add_argument("--loss-mode", choices=("token_mean", "example_mean"), default="token_mean")
+    p.add_argument("--positive-weight", default="1", help="Example-mean CE: positive multiplier or train_ratio")
     p.add_argument("--resume", type=Path, help="Existing Trainer checkpoint, including optimizer state")
     p.add_argument("--offline", action="store_true", help="Require cached model and processor")
     p.add_argument("--wandb-mode", choices=("offline", "online", "disabled"), default="offline")
@@ -158,6 +160,8 @@ def run(args):
         args.run_name = (f"{args.variant}-xgboost" if args.variant == "xgboost" else
                          f"{args.variant}-{args.model.rsplit('/', 1)[-1]}-{args.max_seq_length}")
         args.run_name += "-full" if args.full else "-smoke"
+        if args.loss_mode != "token_mean":
+            args.run_name += f"-{args.loss_mode}-pos{args.positive_weight}"
     args.output = args.output.resolve()
     if args.resume:
         args.resume = args.resume.resolve()
@@ -208,6 +212,18 @@ def run(args):
     trainable, total, percent = count_trainable_parameters(model)
     if not trainable:
         raise RuntimeError("No trainable adapter parameters")
+    positives = sum(int(label) for label in data["train"]["label"])
+    negatives = len(data["train"]) - positives
+    if args.positive_weight == "train_ratio" and (not positives or not negatives):
+        raise ValueError("Training-ratio weighting requires both classes")
+    positive_weight = negatives / positives if args.positive_weight == "train_ratio" else float(args.positive_weight)
+    import math
+    if not math.isfinite(positive_weight) or positive_weight <= 0:
+        raise ValueError("Positive weight must be finite and positive")
+    if args.loss_mode == "token_mean" and positive_weight != 1:
+        raise ValueError("Class weighting requires --loss-mode example_mean")
+    normalization = (negatives + positives * positive_weight) / len(data["train"])
+    class_weights = (1 / normalization, positive_weight / normalization)
     max_steps = args.max_steps if args.max_steps is not None else (-1 if args.full else 2)
     settings = {
         "variant": args.variant, "allow_kg_reduction": args.allow_kg_reduction,
@@ -222,6 +238,9 @@ def run(args):
         "train_stays": len(data["train"]), "validation_stays": len(data["validation"]),
         "epochs": args.epochs, "seed": config.RANDOM_SEED,
         "loss_projection": "supervised_positions_only",
+        "loss_mode": args.loss_mode, "positive_weight": positive_weight,
+        "class_weights": list(class_weights), "train_positives": positives,
+        "train_negatives": negatives, "validation_loss_weighting": "unweighted",
         "quantization": "NF4-double", "dtype": str(dtype),
         "lora_r": config.STEP5_LORA_R, "lora_alpha": config.STEP5_LORA_ALPHA,
         "lora_dropout": config.STEP5_LORA_DROPOUT,
@@ -234,6 +253,13 @@ def run(args):
         "trainable_parameters": trainable, "total_parameters": total,
         "trainable_percent": percent, "gpu": torch.cuda.get_device_name(0),
     }
+    if args.resume:
+        previous_path = args.resume.parent / "run_config.json"
+        if not previous_path.is_file():
+            raise ValueError("Resume requires the original run_config.json")
+        previous = json.loads(previous_path.read_text())
+        if previous.get("loss_mode", "token_mean") != args.loss_mode or previous.get("positive_weight", 1.0) != positive_weight:
+            raise ValueError("Resume loss settings must match the original run")
     (args.output / "run_config.json").write_text(json.dumps(settings, indent=2) + "\n")
     tracking = None
     try:
@@ -283,6 +309,7 @@ def run(args):
         )
         trainer = SepsisTrainer(
             model=model, args=training_args, processor=processor,
+            loss_mode=args.loss_mode, class_weights=class_weights,
             train_dataset=data["train"], eval_dataset=data["validation"],
             data_collator=MultimodalDataCollator(
                 processor=processor, pad_token_id=processor.tokenizer.pad_token_id,

@@ -322,7 +322,8 @@ def get_training_arguments(
     return TrainingArguments(**args_dict)
 
 
-def supervised_position_loss(model, inputs, num_items_in_batch=None):
+def supervised_position_loss(model, inputs, num_items_in_batch=None, *,
+                             example_weights=None, example_mean=False):
     """Exact causal CE using only vocabulary logits that have supervised targets.
 
     Every prompt/image token still enters the transformer. The selected index
@@ -342,15 +343,31 @@ def supervised_position_loss(model, inputs, num_items_in_batch=None):
     outputs = model(**forward, logits_to_keep=positions, use_cache=False, return_dict=True)
     logits = outputs.logits
     selected_targets = targets.index_select(1, positions.to(targets.device)).to(logits.device)
-    loss = torch.nn.functional.cross_entropy(
+    token_loss = torch.nn.functional.cross_entropy(
         logits.float().reshape(-1, logits.shape[-1]), selected_targets.reshape(-1),
-        ignore_index=-100, reduction="sum" if num_items_in_batch is not None else "mean",
-    )
-    if num_items_in_batch is not None:
-        denominator = torch.as_tensor(num_items_in_batch, device=loss.device)
+        ignore_index=-100, reduction="none",
+    ).reshape_as(selected_targets)
+    mask = selected_targets != -100
+    if example_mean:
+        counts = mask.sum(dim=1)
+        if (counts == 0).any():
+            raise ValueError("Every example must have supervised targets")
+        losses = token_loss.sum(dim=1) / counts
+        weights = torch.ones_like(losses) if example_weights is None else torch.as_tensor(
+            example_weights, device=losses.device, dtype=losses.dtype)
+        if weights.shape != losses.shape or not torch.isfinite(weights).all() or (weights <= 0).any():
+            raise ValueError("Example weights must be finite positive aligned values")
+        # Weights are normalized using training prevalence, never per microbatch.
+        # Trainer handles accumulation of these microbatch means.
+        loss = (losses * weights).mean()
+    else:
+        if example_weights is not None:
+            raise ValueError("Class weights require example-mean reduction")
+        denominator = mask.sum() if num_items_in_batch is None else torch.as_tensor(
+            num_items_in_batch, device=logits.device)
         if denominator.item() <= 0:
             raise ValueError("Supervised token denominator must be positive")
-        loss = loss / denominator
+        loss = token_loss.sum() / denominator
     outputs["loss"] = loss
     return loss, outputs
 
@@ -367,6 +384,8 @@ class SepsisTrainer(Trainer):
         eval_dataset: Optional[Any] = None,
         tokenizer: Optional[Any] = None,
         processor: Optional[Any] = None,
+        loss_mode: str = "token_mean",
+        class_weights: Optional[Tuple[float, float]] = None,
         **kwargs: Any,
     ):
         if data_collator is None:
@@ -385,16 +404,40 @@ class SepsisTrainer(Trainer):
             **kwargs,
         )
 
+        if loss_mode not in ("token_mean", "example_mean"):
+            raise ValueError("Unknown loss mode")
+        self.loss_mode = loss_mode
+        self.class_weights = class_weights
+        if loss_mode == "example_mean":
+            if processor is None:
+                raise ValueError("Example-mean loss requires the processor")
+            positive, negative = get_target_token_ids(processor.tokenizer)
+            self.class_target_ids = (tuple(negative), tuple(positive))
         base = model.get_base_model() if hasattr(model, "get_base_model") else model
         self.supervised_logits_only = getattr(getattr(base, "config", None), "model_type", None) == "qwen3_vl"
+        if loss_mode == "example_mean" and not self.supervised_logits_only:
+            raise ValueError("Example-mean loss currently supports Qwen3-VL only")
         if self.supervised_logits_only:
-            self.model_accepts_loss_kwargs = True
+            self.model_accepts_loss_kwargs = loss_mode == "token_mean"
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         if not self.supervised_logits_only:
             return super().compute_loss(model, inputs, return_outputs, num_items_in_batch)
         if self.label_smoother is not None or self.compute_loss_func is not None:
             raise ValueError("Selected-logit loss supports the existing unsmoothed causal CE only")
+        if self.loss_mode == "example_mean":
+            weights = []
+            for row in inputs["labels"]:
+                target = tuple(row[row != -100].tolist())
+                if target not in self.class_target_ids:
+                    raise ValueError("Supervised targets do not match either class label")
+                label = self.class_target_ids.index(target)
+                # Validation loss stays unweighted and comparable across weights.
+                weights.append(self.class_weights[label] if model.training and self.class_weights else 1.0)
+            loss, outputs = supervised_position_loss(model, inputs, example_mean=True,
+                                                      example_weights=weights)
+            self.loss_is_scaled_for_ga = False
+            return (loss, outputs) if return_outputs else loss
         loss, outputs = supervised_position_loss(model, inputs, num_items_in_batch)
         # Modern Trainer must not divide a token-sum-normalized loss again.
         self.loss_is_scaled_for_ga = num_items_in_batch is not None

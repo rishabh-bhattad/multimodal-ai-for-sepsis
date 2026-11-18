@@ -291,3 +291,26 @@ def test_identical_cohort_values_allow_different_integer_widths(predictions):
     frames["xgboost"]=first
     report=evaluate_model_comparison(frames,n_resamples=10)
     assert report["validation"] == "passed"
+
+
+def test_validation_threshold_ties_and_single_class():
+    from src.step5_posthoc_analysis import select_threshold
+    # F1 is 2/3 at thresholds .2 and .8; higher threshold wins.
+    selected = select_threshold([1, 0, 0, 1], [.8, .6, .4, .2])
+    assert selected['threshold'] == .8
+    with pytest.raises(ValueError, match='both validation classes'):
+        select_threshold([0, 0], [.1, .2])
+
+
+def test_paired_bootstrap_identical_models_zero_and_alignment(predictions):
+    from src.step5_posthoc_analysis import paired_comparisons
+    rows = paired_comparisons({'trag': predictions, 'static_rag': predictions.sample(frac=1, random_state=1)},
+                              {'trag': .5, 'static_rag': .5}, n_resamples=25)
+    assert len(rows) == 7
+    for row in rows:
+        assert row['difference_a_minus_b'] == 0
+        assert row['lower'] == row['upper'] == 0
+    changed = predictions.copy()
+    changed.loc[0, 'label'] = 1
+    with pytest.raises(ValueError, match='identical test metadata'):
+        paired_comparisons({'trag': predictions, 'static_rag': changed}, {'trag': .5, 'static_rag': .5}, n_resamples=2)
