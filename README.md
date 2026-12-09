@@ -48,10 +48,66 @@ Neural training uses Qwen3-VL with NF4 QLoRA and language-layer adapters.
 The final adapter is selected by the lowest validation loss. Model-derived
 sepsis scores are not calibrated clinical risk estimates.
 Evaluation reports AUROC, AUPRC (average precision), Brier score, sensitivity,
-and specificity, with subject-level bootstrap confidence intervals. Test
-predictions follow training and validation; the classification threshold is
-0.5 and is not tuned on the test set. Optional generated rationales require
-separate evidence review.
+and specificity, with subject-level bootstrap confidence intervals. The original
+suite reports a fixed threshold of 0.5. Subsequent analyses also select each
+model's threshold by maximum validation F1 (highest threshold on ties), then
+freeze it for test evaluation. Optional generated rationales require separate
+evidence review.
+
+## Latest results
+
+Three experiments completed in November 2026: baseline ablations (November 18),
+class-weighted temporal-RAG (November 19), and direct 27B inference (November
+28). All use the same patient-level splits:
+
+| Split | Patients | ICU stays | Sepsis-positive stays |
+| --- | ---: | ---: | ---: |
+| Train | 5,884 | 6,384 | 1,562 |
+| Validation | 1,261 | 1,361 | 374 |
+| Test | 1,262 | 1,374 | 308 |
+
+Held-out test results below use thresholds selected on validation F1. AUPRC is
+average precision; test prevalence is 22.42%. Brier score is lower-is-better.
+The 8B baseline and weighted runs use Qwen3-VL-8B-Instruct with NF4 QLoRA.
+
+| Model / variant | AUROC | AUPRC | Brier | Threshold | Sensitivity | Specificity | F1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| XGBoost | 0.7941 | 0.5063 | 0.1419 | 0.2103 | 0.7565 | 0.6632 | 0.5178 |
+| Static-RAG 8B | 0.7719 | 0.4939 | 0.1463 | 0.3208 | 0.6266 | 0.7833 | 0.5273 |
+| Temporal-RAG 8B | 0.7652 | 0.4825 | 0.1506 | 0.2942 | 0.7013 | 0.6914 | 0.5064 |
+| No-KG 8B | 0.7581 | 0.4810 | 0.1522 | 0.3208 | 0.6201 | 0.7430 | 0.4942 |
+| Temporal-RAG, positive weight 2 | 0.7608 | 0.4685 | 0.1559 | 0.3775 | 0.5682 | 0.8077 | 0.5087 |
+| Temporal-RAG, positive weight 3.0871 | 0.7499 | 0.4486 | 0.1687 | 0.3208 | 0.7305 | 0.6520 | 0.4978 |
+| Qwen3.8-27B, zero-shot | 0.5900 | 0.2968 | 0.1945 | 0.0293 | 0.8247 | 0.2936 | 0.3863 |
+| Qwen3.8-27B, two-shot | 0.5777 | 0.2751 | 0.2361 | 0.0203 | 0.7468 | 0.3443 | 0.3719 |
+
+XGBoost has the highest observed AUROC and AUPRC; Static-RAG has the highest
+validation-threshold test F1. All paired AUPRC 95% intervals among the four
+baseline variants include zero (2,000 subject-cluster bootstrap draws, seed
+42), so these runs do not establish an AUPRC advantage for temporal retrieval.
+Positive class weighting did not improve temporal-RAG AUPRC. The weighted runs
+also changed loss aggregation from token mean to example mean, without an
+unweighted example-mean control.
+
+Direct 27B inference performed below the fine-tuned 8B baselines and XGBoost.
+The 27B model receives text only, while 8B models receive radiographs when
+available (168 of 1,374 test stays). Its scores use first-token top-five
+log-probabilities, rather than full answer-sequence likelihoods. These runs
+therefore do not isolate model size or fine-tuning effects. Follow-up test
+comparisons are exploratory, use one training seed per candidate, and have no
+multiple-comparison adjustment. Scores remain uncalibrated and the task remains
+retrospective.
+
+The results table is sourced from saved `operating_points.csv` files under
+these local experiment directories (gitignored):
+
+| Experiment | Directory under `data/interim/step5_results/` |
+| --- | --- |
+| Baseline ablations | `corrected_12k_full_02/posthoc_analysis/` |
+| Class-weighted temporal-RAG | `trag_weighted_20261118_01/test_analysis/` |
+| Direct 27B inference | `qwen27b_jetstream/comparison/` |
+
+Each directory also contains `paired_comparisons.csv` for uncertainty estimates.
 
 ## Datasets
 
@@ -90,6 +146,8 @@ multimodal-ai-for-sepsis/
 │   ├── step5_training.py         # Model loading, collators, and inference
 │   ├── step5_tabular_baseline.py # XGBoost baseline
 │   ├── step5_evaluation.py       # Held-out metrics and comparisons
+│   ├── step5_posthoc_analysis.py # Validation thresholds and paired comparisons
+│   ├── step5_jetstream_inference.py # Hosted zero-shot / few-shot inference
 │   ├── step5_evidence_audit.py   # Evidence review utilities
 │   ├── sql/                     # Cohort SQL and MIT-LCP derivations
 │   └── utils.py                 # Shared helpers and image downloading
@@ -181,8 +239,14 @@ new output directory and the chosen context settings:
 ```bash
 ./run_training.sh --suite --full \
   --variants trag static_rag no_kg xgboost \
+  --max-seq-length 12288 --max-image-pixels 262144 \
   --output data/interim/step5_results/suite_full
 ```
+
+The completed baseline suite used these 12K context and image settings with
+compact KG serialization, no edge reduction, three epochs, and seed 42 on an
+NVIDIA A100 40GB. Its local outputs are retained under
+`data/interim/step5_results/corrected_12k_full_02/`.
 
 The suite defaults to the three neural variants; the command above also trains
 XGBoost. Hold model revision, image resolution, and context policy constant
@@ -236,11 +300,3 @@ rejected. Add `--rationales` to save generated test rationales locally.
 ```bash
 python -m pytest tests/ -q
 ```
-
-## Implementation and experiment notes
-
-Detailed implementation checks and experiment measurements are kept outside
-this overview:
-
-- [Compact KG representation and context measurements](docs/experiments/compact-context-check.md)
-- [Supervised-position loss implementation check](docs/experiments/supervised-position-loss-check.md)
