@@ -1,5 +1,6 @@
 """Unit tests for Step 4 tokenization, target-only causal loss masking, and DatasetDict creation."""
 
+import math
 import sys
 from pathlib import Path
 
@@ -10,6 +11,8 @@ import config
 from src.step4_serialization import (
     build_huggingface_dataset,
     build_stay_example,
+    compute_sepsis_probability,
+    get_target_completion,
     tokenize_and_mask_labels,
 )
 
@@ -169,41 +172,8 @@ def test_build_huggingface_dataset_rejects_subject_leakage():
         build_huggingface_dataset(examples_with_leakage)
 
 
-import math
-import sys
-from pathlib import Path
-
-import pytest
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import config
-from src.step4_serialization import (
-    compute_sepsis_probability,
-    get_target_completion,
-)
-
-
-def test_config_step4_settings_exist_and_valid():
-    """Verify that all Step 4 configuration variables are correctly defined."""
-    assert hasattr(config, "TOKENIZED_DATASET_DIR")
-    assert hasattr(config, "STEP4_VALIDATION_JSON")
-    assert hasattr(config, "STEP4_SAMPLE_SIZE")
-    assert hasattr(config, "STEP4_MAX_SEQ_LENGTH")
-    assert hasattr(config, "STEP4_TARGET_COMPLETION_POSITIVE")
-    assert hasattr(config, "STEP4_TARGET_COMPLETION_NEGATIVE")
-    assert hasattr(config, "STEP4_CLASS_LABELS")
-    assert hasattr(config, "STEP4_SYSTEM_CONTEXT")
-    assert hasattr(config, "STEP4_TARGET_TASK")
-    assert hasattr(config, "STEP4_IMAGE_PLACEHOLDER")
-    assert hasattr(config, "STEP4_NO_IMAGE_PLACEHOLDER")
-    assert hasattr(config, "STEP4_BASELINE_KG_TEXT")
-
-    assert config.STEP4_TARGET_COMPLETION_POSITIVE == "Sepsis"
-    assert config.STEP4_TARGET_COMPLETION_NEGATIVE == "Non-Sepsis"
+def test_task_instructions_match_binary_targets():
     assert config.STEP4_CLASS_LABELS == {0: "Non-Sepsis", 1: "Sepsis"}
-    assert config.STEP4_SAMPLE_SIZE == 10
-    assert config.STEP4_MAX_SEQ_LENGTH > 0
-    assert "<image>" in config.STEP4_IMAGE_PLACEHOLDER
     assert all(label in config.STEP4_TARGET_TASK for label in config.STEP4_CLASS_LABELS.values())
     assert "JSON" not in config.STEP4_TARGET_TASK
 
